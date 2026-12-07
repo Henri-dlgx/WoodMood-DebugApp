@@ -476,6 +476,50 @@
     <div class="share-note" id="hist-info">Enter your Supabase project details above, then Fetch.</div>
   </div>
 
+  <div class="card" id="xp-card">
+    <h2>Export CSV — full history (HomeServer)</h2>
+    <div class="export-row">
+      <label class="export-label">Stove</label>
+      <select id="xp-stove" onchange="xpChanged()"></select>
+      <span style="display:inline-flex;align-items:center;gap:6px"><label class="export-label">From</label>
+      <input id="xp-from-d" type="date" onchange="xpFromDayChanged()" style="width:150px"/>
+      <input id="xp-from-t" type="time" step="1" onchange="xpChanged(true)" title="Optional — French time" style="width:120px"/></span>
+      <span style="display:inline-flex;align-items:center;gap:6px"><label class="export-label">to</label>
+      <input id="xp-to-d" type="date" onchange="xpChanged()" style="width:150px"/>
+      <input id="xp-to-t" type="time" step="1" onchange="xpChanged(true)" title="Optional — French time (the end minute is included)" style="width:120px"/></span>
+    </div>
+    <div class="export-row" style="margin-top:8px">
+      <button class="btn-share" onclick="xpQuick('timeline')" title="Copy the timeline's current zoom window (fetch and zoom first)">Timeline window</button>
+      <button class="btn-share" onclick="xpQuick('hour')">Last hour</button>
+      <button class="btn-share" onclick="xpQuick('today')">Today</button>
+      <button class="btn-share" onclick="xpQuick('yesterday')">Yesterday</button>
+      <button class="btn-share" onclick="xpQuick('week')">Last 7 days</button>
+      <button class="btn-share" onclick="xpQuick('all')">Everything</button>
+      <button class="btn-share" onclick="xpQuick('notimes')">Clear times</button>
+    </div>
+    <div class="export-row" style="margin-top:8px">
+      <label class="export-label">Format</label>
+      <select id="xp-format" onchange="xpChanged()">
+        <option value="wide">One column per value (analysis)</option>
+        <option value="raw">Raw messages, every topic (JSON)</option>
+      </select>
+      <label class="export-label">Detail</label>
+      <select id="xp-every" onchange="xpEveryTouched = true; xpChanged()">
+        <option value="0">Every sample</option>
+        <option value="10s">Avg per 10 s</option>
+        <option value="1min" selected>Avg per minute</option>
+        <option value="5min">Avg per 5 min</option>
+        <option value="15min">Avg per 15 min</option>
+        <option value="1h">Avg per hour</option>
+      </select>
+      <label class="export-label" style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap"><input id="xp-excel" type="checkbox" style="width:auto"/> French Excel</label>
+      <button class="btn-connect" id="xp-go" onclick="xpDownload()">Download CSV</button>
+    </div>
+    <div class="share-note" id="xp-window" style="color:var(--text);font-weight:600"></div>
+    <div class="share-note" id="xp-info">Needs the HomeServer address and key in the box above, with Tailscale on.</div>
+    <div class="share-note">Server-side export of the whole stored history — no row cap, unlike the buttons above. Times are French time; leave them empty for whole days. Averages: numbers are averaged, states/codes/text keep the last value, <code>samples</code> counts the readings. Raw adds crash, firmware, stats and live messages.</div>
+  </div>
+
   <div class="card">
     <h2>Timeline</h2>
     <div class="share-note" style="margin-top:0;margin-bottom:10px">Stove temp with its setpoint as a red line on the same scale, fan speeds and chip temp overlaid — each otherwise scaled to its own range so they're comparable — with insertion markers, per-side log tracks, the active side, the setpoint (scheduled vs constant), whether auto-insertion was actually able to run, the diagnostic code behind it, automatic vs manual feeding (with hand-fed logs marked), every restart (with its reset reason and any firmware flash, when status/crash and status/firmware are in the fetch), and a samples lane showing where data actually arrived — so a stretch where the stove went quiet without rebooting stands out — and a live lane under it showing when an app had the stove in live mode (1 s updates instead of every 30 s), all on one shared time axis. Drag the handles to zoom; hover for exact values.</div>
@@ -1435,6 +1479,7 @@ function switchTab(name) {
   document.getElementById('tab-btn-history').classList.toggle('active', name === 'history');
   document.getElementById('tab-btn-fleet').classList.toggle('active', name === 'fleet');
   if (name === 'fleet') { renderFleet(); if (!fleetData) fleetUnlock(true); }
+  if (name === 'history') xpInit();
   renderUnitBar();
 }
 
@@ -2547,6 +2592,7 @@ function saveSupabaseConfig() {
   if (!supaCfg.url || !supaCfg.key) { alert('Fill in both the project URL and the anon key'); return; }
   localStorage.setItem(SUPA_LS, JSON.stringify(supaCfg));
   alert('Saved.');
+  xpInit(true);
 }
 
 const HIST_PAGE_SIZE = 1000;    // Supabase's PostgREST default max rows per request
@@ -3568,6 +3614,169 @@ function tlWireOnce() {
     tt.style.left = Math.min(pxX + 12, rc.width - 170) + 'px'; tt.style.top = '6px';
   });
   host.addEventListener('pointerleave', tlHideTT);
+}
+
+// ============================================================
+// EXPORT CSV from the HomeServer (/export.csv on the same address as the
+// History URL). Nothing about the server is stored in this public file: the
+// address, the key and the stove list all come from what this browser saved.
+// ============================================================
+let xpStoves = [];
+let xpEveryTouched = false;
+let xpLoadedFor = '';
+let xpBusy = false;
+
+// ms -> { d: 'YYYY-MM-DD', t: 'HH:MM:SS' } in French time, whatever this computer's time zone
+function xpParis(ms) {
+  const parts = {};
+  new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date(ms)).forEach(p => { parts[p.type] = p.value; });
+  return { d: `${parts.year}-${parts.month}-${parts.day}`, t: `${parts.hour}:${parts.minute}:${parts.second}` };
+}
+
+function xpInfo(html, isErr) {
+  document.getElementById('xp-info').innerHTML = isErr ? `<span style="color:var(--red)">${html}</span>` : html;
+}
+
+async function xpInit(force) {
+  if (!supaCfg.url || !supaCfg.key) { xpInfo('Needs the HomeServer address and key in the box above, with Tailscale on.'); return; }
+  if (!document.getElementById('xp-from-d').value) xpQuick('week', true);
+  const sig = supaCfg.url + '|' + supaCfg.key;
+  if (!force && xpLoadedFor === sig && xpStoves.length) return;
+  xpInfo('Connecting to the server…');
+  try {
+    const r = await fetch(`${supaCfg.url}/export/stoves`, { headers: { apikey: supaCfg.key }, cache: 'no-store' });
+    if (r.status === 401) throw new Error('The server refused the key saved above.');
+    if (r.status === 404) throw new Error('This address has no CSV export — it only works with the HomeServer address (not Supabase).');
+    if (!r.ok) throw new Error(`The server answered ${r.status}.`);
+    xpStoves = await r.json();
+    xpLoadedFor = sig;
+  } catch (e) {
+    xpStoves = [];
+    document.getElementById('xp-stove').innerHTML = '';
+    xpInfo(e instanceof TypeError ? 'Cannot reach the server — is Tailscale on, and is the HomeServer address saved above?' : escapeHtml(e.message), true);
+    return;
+  }
+  const sel = document.getElementById('xp-stove');
+  const cur = sel.value || histStove();
+  sel.innerHTML = '<option value="ALL">All stoves</option>' + xpStoves.map(s =>
+    `<option value="${escapeHtml(s.stove)}">${escapeHtml(s.stove)} (${s.first} → ${s.last})</option>`).join('');
+  sel.value = xpStoves.some(s => s.stove === cur) ? cur : (xpStoves[0] ? xpStoves[0].stove : 'ALL');
+  xpInfo(`Connected — ${xpStoves.length} stoves on the server. Pick a window, then Download CSV.`);
+  xpChanged();
+}
+
+function xpFromDayChanged() {
+  const f = document.getElementById('xp-from-d'), t = document.getElementById('xp-to-d');
+  if (!t.value || t.value < f.value) t.value = f.value;
+  xpChanged();
+}
+
+// timeEdited: a precise window usually means "show me every sample" — unless Detail was picked by hand
+function xpChanged(timeEdited) {
+  const g = id => document.getElementById(id).value;
+  if (timeEdited && (g('xp-from-t') || g('xp-to-t')) && !xpEveryTouched) document.getElementById('xp-every').value = '0';
+  document.getElementById('xp-every').disabled = g('xp-format') !== 'wide';
+  const fd = g('xp-from-d'), td = g('xp-to-d'), ft = g('xp-from-t'), tt = g('xp-to-t');
+  const s = xpStoves.find(x => x.stove === g('xp-stove'));
+  const el = document.getElementById('xp-window');
+  if (!fd || !td) { el.textContent = ''; return; }
+  // length of the window (the date inputs are French days; the difference is what matters)
+  const a = Date.parse(`${fd}T${ft || '00:00'}Z`);
+  const b = tt ? Date.parse(`${td}T${tt}Z`) : Date.parse(`${td}T00:00Z`) + 86400000;
+  const mins = Math.round((b - a) / 60000);
+  if (!(b >= a)) { el.innerHTML = '<span style="color:var(--red)">The start is after the end.</span>'; return; }
+  const len = mins < 1 ? 'under a minute' : mins < 60 ? `${mins} min` : mins < 2880 ? `${Math.floor(mins / 60)} h${mins % 60 ? ' ' + (mins % 60) + ' min' : ''}` : `${Math.round(mins / 1440)} days`;
+  const day = d => new Date(d + 'T12:00:00Z').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+  el.textContent = `${g('xp-stove') === 'ALL' ? 'All stoves' : g('xp-stove')} · ${day(fd)} ${ft || '00:00'} → ${td === fd ? '' : day(td) + ' '}${tt || 'end of day'} (${len}, French time)`
+    + (s ? ` · data from ${s.first} to ${s.last}` : '');
+}
+
+function xpQuick(kind, silent) {
+  const set = (id, v) => { document.getElementById(id).value = v; };
+  const now = Date.now();
+  let a, b, times = false;
+  if (kind === 'timeline') {
+    if (!tlData || !tlWin) { alert('Fetch some data and zoom the timeline first.'); return; }
+    a = xpParis(Math.floor(tlWin.a / 1000) * 1000); b = xpParis(Math.floor(tlWin.b / 1000) * 1000); times = true;
+    const st = (histUnit.serial || histStove() || '').toUpperCase();
+    if (st && xpStoves.some(x => x.stove === st)) set('xp-stove', st);
+  } else if (kind === 'hour') {
+    a = xpParis(now - 3600000); b = xpParis(now); times = true;
+  } else if (kind === 'today') {
+    a = b = xpParis(now);
+  } else if (kind === 'yesterday') {
+    a = b = xpParis(now - 86400000);
+  } else if (kind === 'week') {
+    a = xpParis(now - 6 * 86400000); b = xpParis(now);
+  } else if (kind === 'all') {
+    const st = document.getElementById('xp-stove').value;
+    const firsts = xpStoves.filter(x => st === 'ALL' || x.stove === st).map(x => x.first).sort();
+    a = { d: firsts[0] || xpParis(now).d }; b = xpParis(now);
+  }
+  if (kind !== 'notimes') {
+    set('xp-from-d', a.d); set('xp-to-d', b.d);
+  }
+  set('xp-from-t', times ? a.t : ''); set('xp-to-t', times ? b.t : '');
+  if (times && !xpEveryTouched) set('xp-every', '0');
+  if (!silent) xpChanged();
+}
+
+async function xpDownload() {
+  if (xpBusy) return;
+  if (!supaCfg.url || !supaCfg.key) { alert('Save the HomeServer address and key above first.'); return; }
+  if (!xpStoves.length) { await xpInit(true); if (!xpStoves.length) return; }
+  const g = id => document.getElementById(id).value;
+  const q = new URLSearchParams({ stove: g('xp-stove'), from: g('xp-from-d') });
+  if (g('xp-from-t')) q.set('from_time', g('xp-from-t'));
+  q.set('to', g('xp-to-d'));
+  if (g('xp-to-t')) q.set('to_time', g('xp-to-t'));
+  q.set('format', g('xp-format'));
+  if (g('xp-format') === 'wide') q.set('every', g('xp-every'));
+  if (document.getElementById('xp-excel').checked) q.set('excel', '1');
+  const btn = document.getElementById('xp-go');
+  xpBusy = true; btn.disabled = true;
+  const t0 = Date.now();
+  xpInfo('Preparing the file on the server…');
+  try {
+    const r = await fetch(`${supaCfg.url}/export.csv?${q}`, { headers: { apikey: supaCfg.key }, cache: 'no-store' });
+    if (!r.ok) {
+      let msg = `The server answered ${r.status}`;
+      try { msg = (await r.json()).message || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    const cd = r.headers.get('Content-Disposition') || '';
+    const name = (/filename="([^"]+)"/.exec(cd) || [])[1] || `woodmood_${g('xp-stove')}.csv`;
+    const reader = r.body.getReader(), chunks = [];
+    let got = 0, lines = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); got += value.length;
+      for (let i = 0; i < value.length; i++) if (value[i] === 10) lines++;
+      xpInfo(`Downloading… ${(got / 1048576).toFixed(1)} MB`);
+    }
+    const blob = new Blob(chunks, { type: 'text/csv' });
+    const tail = await blob.slice(Math.max(0, blob.size - 400)).text();
+    const rows = Math.max(0, lines - (tail.includes('EXPORT FAILED') ? 3 : 1));  // minus the header
+    if (rows === 0 && !tail.includes('EXPORT FAILED')) {
+      xpInfo('No data in that window — the stove sent nothing then (nothing was saved).', true);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url; link.download = name;
+    document.body.appendChild(link); link.click(); document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    const secs = ((Date.now() - t0) / 1000).toFixed(0);
+    if (tail.includes('EXPORT FAILED')) xpInfo(`${escapeHtml(name)} is INCOMPLETE — the server hit an error part-way. Try a shorter range.`, true);
+    else xpInfo(`<span style="color:var(--green)">Downloaded ${escapeHtml(name)}</span> — ${rows.toLocaleString()} rows, ${(got / 1048576).toFixed(1)} MB, ${secs} s.`);
+  } catch (e) {
+    xpInfo(e instanceof TypeError ? 'Cannot reach the server — is Tailscale on?' : escapeHtml(e.message), true);
+  } finally {
+    xpBusy = false; btn.disabled = false;
+  }
 }
 
 function downloadHistoryCsv() {
