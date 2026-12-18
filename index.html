@@ -117,6 +117,29 @@
   table.fleet .ok{color:var(--green)}
   table.fleet .warn{color:var(--amber)}
 
+  /* stove picker on the Live tab: dropdown, with a free-text box for "Other…" */
+  .serial-pick{display:flex;gap:6px;min-width:0}
+  .serial-pick select{flex:1;min-width:0}
+  .serial-pick input{flex:1;min-width:0}
+
+  /* fleet live chart — every stove, last 2 h */
+  .fl-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+  .fl-head h2{margin:0;margin-right:auto}
+  .fl-chartbox{position:relative}
+  .fl-tip{position:absolute;top:6px;pointer-events:none;background:#0d0f14;border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.5;white-space:nowrap;display:none;z-index:2}
+  .fl-tip b{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .fl-stoves{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-top:10px}
+  .fl-stove{background:#0d0f14;border:1px solid transparent;border-radius:8px;padding:8px 10px;cursor:pointer;user-select:none}
+  .fl-stove:hover{border-color:var(--border)}
+  .fl-stove.hidden{opacity:.4}
+  .fl-stove .top{display:flex;align-items:center;gap:6px}
+  .fl-stove .sw{width:10px;height:10px;border-radius:50%;flex:none}
+  .fl-stove .ser{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:13px}
+  .fl-stove .val{margin-left:auto;font-weight:700;font-size:15px}
+  .fl-stove .meta{font-size:11px;color:var(--dim);margin-top:3px;line-height:1.4}
+  .fl-stove .meta .ok{color:var(--green)} .fl-stove .meta .warn{color:var(--amber)} .fl-stove .meta .bad{color:var(--red)}
+  .fl-stove .open{float:right;font-size:11px;color:var(--blue);background:none;padding:0;margin-top:3px}
+
   /* switch & sensor check (status/inputs + status/usb_mode) */
   .inp-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
   .inp-head h2{margin:0}
@@ -282,7 +305,10 @@
       <input id="cfg-port"   placeholder="WSS port  e.g. 8084" type="number"/>
       <input id="cfg-user"   placeholder="Username"/>
       <input id="cfg-pass"   placeholder="Password" type="password"/>
-      <input id="cfg-serial" placeholder="Device serial  e.g. ABC123"/>
+      <div class="serial-pick">
+        <select id="cfg-serial-sel" onchange="onSerialPick()" title="Stove to watch"></select>
+        <input id="cfg-serial" placeholder="Serial  e.g. ABC123" style="display:none"/>
+      </div>
       <button class="btn-connect" id="conn-btn" onclick="toggleConnect()">Connect</button>
     </div>
     <div class="status-row">
@@ -623,6 +649,23 @@
   </div>
 
   <div id="tab-fleet" style="display:none">
+  <div class="card" id="fl-card" style="display:none">
+    <div class="fl-head">
+      <h2>Live — every stove, last 2 hours</h2>
+      <select id="fl-metric" onchange="flRender()">
+        <option value="temp">Fire temperature</option>
+        <option value="room">Room temperature</option>
+        <option value="fan">Main fan</option>
+      </select>
+      <button class="btn-share" onclick="flRefresh(true)">Refresh</button>
+    </div>
+    <div class="fl-chartbox" id="fl-chartbox">
+      <canvas id="fl-chart" width="960" height="300" style="width:100%;height:300px;display:block"></canvas>
+      <div class="fl-tip" id="fl-tip"></div>
+    </div>
+    <div class="fl-stoves" id="fl-stoves"></div>
+    <div class="share-note" id="fl-note"></div>
+  </div>
   <div class="card">
     <h2>Fleet</h2>
     <div id="fleet-locked">
@@ -1459,6 +1502,7 @@ let lastRecordedAt = 0;
 
 window.addEventListener('load', () => {
   fillForm();
+  fleetUnlock(true);   // saved fleet password (this browser tab only) → full stove dropdown
   tickClock();
   setInterval(tickClock, 1000);
   loadHistory();
@@ -1466,6 +1510,8 @@ window.addEventListener('load', () => {
   renderUnitBar();
   ovInitDetails();
   renderOverview();
+  serialPickWire();
+  flWireHover();
 });
 
 // ============================================================
@@ -1479,6 +1525,7 @@ function switchTab(name) {
   document.getElementById('tab-btn-history').classList.toggle('active', name === 'history');
   document.getElementById('tab-btn-fleet').classList.toggle('active', name === 'fleet');
   if (name === 'fleet') { renderFleet(); if (!fleetData) fleetUnlock(true); }
+  flTabShown(name === 'fleet');
   if (name === 'history') xpInit();
   renderUnitBar();
 }
@@ -1537,6 +1584,7 @@ async function fleetUnlock(fromSaved) {
   fleetBusy = false;
   renderFleet();
   fillHistStoveSelect();
+  fillSerialSelect();
 }
 
 function fleetLock() {
@@ -1545,12 +1593,15 @@ function fleetLock() {
   document.getElementById('fleet-msg').textContent = '';
   renderFleet();
   fillHistStoveSelect();
+  fillSerialSelect();
 }
 
 function renderFleet() {
   const locked = !fleetData;
   document.getElementById('fleet-locked').style.display = locked ? '' : 'none';
   document.getElementById('fleet-open').style.display = locked ? 'none' : '';
+  document.getElementById('fl-card').style.display = locked ? 'none' : '';
+  flTabShown(!locked && document.getElementById('tab-fleet').style.display !== 'none');
   if (locked) return;
   const tbl = document.getElementById('fleet-table');
   const rows = fleetData.stoves.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -1569,6 +1620,396 @@ function renderFleet() {
     `Snapshot of ${fleetData.asOf}, taken from the newest build folder of each stove. ` +
     'The date is when the build was made; "flash not recorded" means the build notes do not say it reached the stove. ' +
     'To update it: edit fleet.json, then run tools/fleet-encrypt.mjs.';
+}
+
+// ============================================================
+// STOVE PICKER (Live tab) — a dropdown instead of a typed serial.
+// Serials are NOT written in this public page: the list is the encrypted fleet
+// block's historySerials (once the Fleet tab is unlocked) plus the stoves picked
+// on this device. "Other…" opens a box for a stove that is in neither.
+// The hidden #cfg-serial input stays the one source the rest of the page reads.
+// ============================================================
+const RECENT_SERIALS_LS = 'woodmood_debug_recent_serials';
+const SERIAL_OTHER = '__other__';
+const SERIAL_RE = /^[A-Z0-9]{3,12}$/;
+let serialOtherOpen = false;
+
+function recentSerials() {
+  try {
+    const a = JSON.parse(localStorage.getItem(RECENT_SERIALS_LS) || '[]');
+    return Array.isArray(a) ? a.map(s => String(s).toUpperCase()).filter(s => SERIAL_RE.test(s)) : [];
+  } catch (e) { return []; }
+}
+
+function rememberSerial(s) {
+  s = String(s || '').trim().toUpperCase();
+  if (!SERIAL_RE.test(s)) return;
+  const a = [s, ...recentSerials().filter(x => x !== s)].slice(0, 12);
+  try { localStorage.setItem(RECENT_SERIALS_LS, JSON.stringify(a)); } catch (e) {}
+}
+
+function pickerSerials() {
+  const fleet = (fleetData && Array.isArray(fleetData.historySerials)) ? fleetData.historySerials : [];
+  const out = [];
+  [...fleet, ...recentSerials()].forEach(s => { s = String(s).toUpperCase(); if (s && !out.includes(s)) out.push(s); });
+  return out;
+}
+
+function fillSerialSelect() {
+  const sel = document.getElementById('cfg-serial-sel');
+  const input = document.getElementById('cfg-serial');
+  if (!sel) return;
+  const cur = input.value.trim().toUpperCase();
+  const list = pickerSerials();
+  if (!serialOtherOpen && cur && !list.includes(cur)) list.unshift(cur);
+  sel.innerHTML = (cur && !serialOtherOpen ? '' : '<option value="">— pick a stove —</option>')
+    + list.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')
+    + (fleetData ? '' : '<option value="" disabled>Unlock the Fleet tab to list every stove</option>')
+    + `<option value="${SERIAL_OTHER}">Other…</option>`;
+  sel.value = serialOtherOpen ? SERIAL_OTHER : (cur || '');
+  input.style.display = serialOtherOpen ? '' : 'none';
+}
+
+function onSerialPick() {
+  const sel = document.getElementById('cfg-serial-sel');
+  const input = document.getElementById('cfg-serial');
+  if (sel.value === SERIAL_OTHER) {
+    serialOtherOpen = true;
+    input.value = '';
+    input.style.display = '';
+    input.focus();
+    return;
+  }
+  serialOtherOpen = false;
+  input.style.display = 'none';
+  input.value = sel.value;
+  if (!sel.value) return;
+  // Picking a stove switches to it straight away (when the login is filled in).
+  const ready = ['cfg-broker', 'cfg-user'].every(id => document.getElementById(id).value.trim());
+  if (client) disconnect();
+  if (ready) saveAndConnect();
+}
+
+function serialPickWire() {
+  document.getElementById('cfg-serial').addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    if (client) disconnect();
+    saveAndConnect();
+  });
+}
+
+// ============================================================
+// FLEET LIVE — every stove's status/full over the last 2 hours, read from
+// Supabase (the same `logs` table as History; MQTT logins are per stove, the
+// cloud log has them all). The window is wall-clock now − 2 h. Every 30 s
+// only the rows newer than the last one held are fetched; older ones slide out.
+// Runs only while the Fleet tab is open, unlocked, and the browser tab visible.
+// ============================================================
+const FL_WINDOW_MS  = 2 * 3600000;
+const FL_REFRESH_MS = 30000;
+const FL_GAP_MS     = 3 * 60000;   // no row for this long → break the line (stove off or offline)
+const FL_ONLINE_MS  = 2 * 60000;   // status/full comes at least every 30 s, so older = quiet
+const FL_HIDDEN_LS  = 'woodmood_debug_fl_hidden';
+const FL_METRIC = {
+  temp: { label: 'Fire temperature', unit: '°C', get: r => plausibleValue('stove_temp', r.temp) ? r.temp : null },
+  room: { label: 'Room temperature', unit: '°C', get: r => r.roomOk !== false && plausibleValue('room_temp', r.room) ? r.room : null },
+  fan:  { label: 'Main fan',         unit: '%',  get: r => typeof r.fan === 'number' && r.fan >= 0 && r.fan <= 100 ? r.fan : null, fixed: [0, 100] },
+};
+let flData = new Map();   // serial -> { rows: [{ t, temp, room, roomOk, fan, state, diag }], lastRaw, err }
+let flTimer = null, flAgeTimer = null, flBusy = false, flUpdatedAt = 0, flMsg = '';
+let flGeom = null;        // last drawn chart geometry, for the hover read-out
+let flHidden = new Set();
+try { flHidden = new Set(JSON.parse(localStorage.getItem(FL_HIDDEN_LS) || '[]')); } catch (e) {}
+
+function flSerials() {
+  return (fleetData && Array.isArray(fleetData.historySerials))
+    ? fleetData.historySerials.map(s => String(s).toUpperCase()) : [];
+}
+function flColor(serial) {
+  const i = flSerials().indexOf(serial);
+  return CHART_PALETTE[(i < 0 ? 0 : i) % CHART_PALETTE.length];
+}
+function flMetric() { return FL_METRIC[document.getElementById('fl-metric').value] || FL_METRIC.temp; }
+
+function flTabShown(on) {
+  const want = !!(on && fleetData);
+  if (!fleetData) flData = new Map();
+  if (want && !flTimer) {
+    flRefresh(false);
+    flTimer = setInterval(() => { if (document.visibilityState === 'visible') flRefresh(false); }, FL_REFRESH_MS);
+    flAgeTimer = setInterval(flRender, 10000);   // keep "seen 40 s ago" and the time axis moving
+  } else if (!want && flTimer) {
+    clearInterval(flTimer); clearInterval(flAgeTimer);
+    flTimer = flAgeTimer = null;
+  }
+}
+
+function flRow(r) {
+  return { t: Date.parse(r.received_at), temp: r.t, room: r.r, roomOk: r.rok, fan: r.f, state: r.st, diag: r.dc };
+}
+
+async function flRefresh(manual) {
+  if (flBusy || !fleetData) return;
+  if (!supaCfg.url || !supaCfg.key) {
+    flMsg = 'Save the Supabase project URL and anon key on the History tab first — this chart reads the same cloud log.';
+    flRender();
+    return;
+  }
+  flBusy = true;
+  if (manual) { flMsg = 'Loading…'; flRenderNote(); }
+  const headers = { apikey: supaCfg.key, Authorization: `Bearer ${supaCfg.key}` };
+  const cutoff = Date.now() - FL_WINDOW_MS;
+  const enc = encodeURIComponent;
+  await Promise.all(flSerials().map(async serial => {
+    let d = flData.get(serial);
+    if (!d) { d = { rows: [], lastRaw: null, err: '' }; flData.set(serial, d); }
+    // First load: the whole window. After that: only what is newer than the last row held.
+    const op = d.lastRaw && Date.parse(d.lastRaw) >= cutoff ? 'gt' : 'gte';
+    const since = op === 'gt' ? d.lastRaw : new Date(cutoff).toISOString();
+    if (op === 'gte') d.rows = [];
+    let offset = 0;
+    try {
+      while (true) {
+        const q = `${supaCfg.url}/rest/v1/logs?select=received_at,t:payload->stove_temp,r:payload->room_temp,`
+          + `rok:payload->room_temp_ok,f:payload->fan_main,st:payload->>system_state,dc:payload->diag_code`
+          + `&device=eq.${enc(serial)}&topic=eq.${enc('WoodMood' + serial + '/status/full')}`
+          + `&received_at=${op}.${enc(since)}&order=received_at.asc&limit=${HIST_PAGE_SIZE}&offset=${offset}`;
+        const res = await fetch(q, { headers });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const page = await res.json();
+        page.forEach(r => d.rows.push(flRow(r)));
+        if (page.length) d.lastRaw = page[page.length - 1].received_at;
+        if (page.length < HIST_PAGE_SIZE) break;
+        offset += HIST_PAGE_SIZE;
+      }
+      d.err = '';
+    } catch (e) {
+      d.err = e instanceof TypeError ? 'cannot reach Supabase' : e.message;
+    }
+    const keepFrom = Date.now() - FL_WINDOW_MS;
+    let i = 0;
+    while (i < d.rows.length && d.rows[i].t < keepFrom) i++;
+    if (i) d.rows.splice(0, i);
+  }));
+  flBusy = false;
+  flUpdatedAt = Date.now();
+  flMsg = '';
+  flRender();
+}
+
+function flToggle(serial) {
+  if (flHidden.has(serial)) flHidden.delete(serial); else flHidden.add(serial);
+  try { localStorage.setItem(FL_HIDDEN_LS, JSON.stringify([...flHidden])); } catch (e) {}
+  flRender();
+}
+
+function flOpenLive(serial) {
+  serialOtherOpen = false;
+  document.getElementById('cfg-serial').value = serial;
+  switchTab('live');
+  fillSerialSelect();
+  const ready = ['cfg-broker', 'cfg-user'].every(id => document.getElementById(id).value.trim());
+  if (client) disconnect();
+  if (ready) saveAndConnect();
+}
+
+function flAgo(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return s + ' s';
+  const m = Math.round(s / 60);
+  return m < 90 ? m + ' min' : (m / 60).toFixed(1) + ' h';
+}
+
+function flNiceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+  const f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+}
+
+// Builds every stove's series for the chosen metric. bad = impossible fire
+// readings (e.g. 2147483647 from a failed probe read), kept out of the line.
+function flSeries(m) {
+  return flSerials().map(serial => {
+    const d = flData.get(serial) || { rows: [], err: '' };
+    const pts = [];
+    let bad = 0;
+    d.rows.forEach(r => {
+      const v = m.get(r);
+      if (v !== null) pts.push({ t: r.t, v });
+      if (typeof r.temp === 'number' && !plausibleValue('stove_temp', r.temp)) bad++;
+    });
+    return { serial, color: flColor(serial), pts, bad, last: d.rows[d.rows.length - 1] || null, err: d.err, loaded: flData.has(serial) };
+  });
+}
+
+function flRender() {
+  if (!fleetData || document.getElementById('fl-card').style.display === 'none') return;
+  flDrawChart(null);
+  flRenderTiles();
+  flRenderNote();
+}
+
+function flDrawChart(hoverT) {
+  const canvas = document.getElementById('fl-chart');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const m = flMetric();
+  const plotLeft = 46, plotRight = W - 14, plotTop = 10, plotBottom = H - 34;
+  const xMax = Date.now(), xMin = xMax - FL_WINDOW_MS;
+  const series = flSeries(m).filter(s => !flHidden.has(s.serial) && s.pts.length);
+  flGeom = null;
+  if (!series.length) {
+    ctx.fillStyle = '#8a90a2';
+    ctx.font = '12px sans-serif';
+    const anyRows = [...flData.values()].some(d => d.rows.length);
+    ctx.fillText(!supaCfg.url ? 'Connect Supabase on the History tab to see the fleet'
+      : flData.size === 0 ? 'Loading…'
+      : anyRows ? 'Every stove with data is hidden — click a stove below to show it'
+      : 'No stove has logged anything in the last 2 hours', 10, 80);
+    return;
+  }
+
+  let yMin, yMax;
+  if (m.fixed) [yMin, yMax] = m.fixed;
+  else {
+    yMin = Infinity; yMax = -Infinity;
+    series.forEach(s => s.pts.forEach(p => { if (p.t >= xMin) { if (p.v < yMin) yMin = p.v; if (p.v > yMax) yMax = p.v; } }));
+    if (!isFinite(yMin)) { yMin = 0; yMax = 100; }
+    if (yMax - yMin < 10) { yMin -= 5; yMax += 5; }
+    const step = flNiceStep((yMax - yMin) / 4);
+    yMin = Math.floor(yMin / step) * step;
+    yMax = Math.ceil(yMax / step) * step;
+    if (m === FL_METRIC.temp && yMin < 0) yMin = 0;
+  }
+  const sx = t => plotLeft + (t - xMin) / (xMax - xMin) * (plotRight - plotLeft);
+  const sy = v => plotBottom - (v - yMin) / (yMax - yMin || 1) * (plotBottom - plotTop);
+
+  const yTicks = 4;
+  ctx.font = '10px sans-serif';
+  for (let i = 0; i <= yTicks; i++) {
+    const v = yMin + (yMax - yMin) * i / yTicks;
+    const y = sy(v);
+    ctx.strokeStyle = 'rgba(138,144,162,0.15)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(plotLeft, y); ctx.lineTo(plotRight, y); ctx.stroke();
+    ctx.fillStyle = '#8a90a2';
+    ctx.textAlign = 'right';
+    ctx.fillText(Math.round(v) + m.unit, plotLeft - 6, y + 3);
+  }
+  ctx.textAlign = 'left';
+  drawTimeAxis(ctx, xMin, xMax, plotLeft, plotRight, plotTop, plotBottom, 8);
+
+  // One averaged point per 2 px column; the line breaks where the stove went quiet.
+  series.forEach(s => {
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    let started = false, bucket = null, sum = 0, n = 0, bt = 0, prevT = null;
+    const flush = () => {
+      if (!n) return;
+      const x = sx(bt / n), y = sy(sum / n);
+      if (started) ctx.lineTo(x, y); else { ctx.moveTo(x, y); started = true; }
+      sum = 0; n = 0; bt = 0;
+    };
+    s.pts.forEach(p => {
+      if (p.t < xMin) return;
+      if (prevT !== null && p.t - prevT > FL_GAP_MS) { flush(); started = false; bucket = null; }
+      const b = Math.floor(sx(p.t) / 2);
+      if (bucket !== null && b !== bucket) flush();
+      bucket = b; sum += p.v; bt += p.t; n++; prevT = p.t;
+    });
+    flush();
+    ctx.stroke();
+    // dot on the newest reading so a single point or a short run still shows
+    const lp = s.pts[s.pts.length - 1];
+    ctx.fillStyle = s.color;
+    ctx.beginPath(); ctx.arc(sx(lp.t), sy(lp.v), 3, 0, Math.PI * 2); ctx.fill();
+  });
+
+  flGeom = { xMin, xMax, plotLeft, plotRight, plotTop, plotBottom, series, m };
+
+  if (hoverT !== null && hoverT >= xMin && hoverT <= xMax) {
+    const x = sx(hoverT);
+    ctx.strokeStyle = 'rgba(232,234,240,0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, plotTop); ctx.lineTo(x, plotBottom); ctx.stroke();
+  }
+}
+
+// Nearest reading to t within the gap limit, by binary search (points are time-ordered).
+function flNearest(pts, t) {
+  let lo = 0, hi = pts.length - 1;
+  if (hi < 0) return null;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid].t < t) lo = mid + 1; else hi = mid; }
+  let best = pts[lo];
+  if (lo > 0 && Math.abs(pts[lo - 1].t - t) < Math.abs(best.t - t)) best = pts[lo - 1];
+  return Math.abs(best.t - t) <= FL_GAP_MS ? best : null;
+}
+
+function flWireHover() {
+  const canvas = document.getElementById('fl-chart');
+  const tip = document.getElementById('fl-tip');
+  canvas.addEventListener('mousemove', e => {
+    if (!flGeom) return;
+    const g = flGeom;
+    const cx = e.offsetX * canvas.width / canvas.clientWidth;
+    if (cx < g.plotLeft || cx > g.plotRight) { tip.style.display = 'none'; flDrawChart(null); return; }
+    const t = g.xMin + (cx - g.plotLeft) / (g.plotRight - g.plotLeft) * (g.xMax - g.xMin);
+    flDrawChart(t);
+    const lines = g.series.map(s => {
+      const p = flNearest(s.pts, t);
+      return `<div><span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${s.color};margin-right:5px"></span>`
+        + `<b>${escapeHtml(s.serial)}</b> ${p ? Math.round(p.v) + g.m.unit : '<span style="color:var(--dim)">—</span>'}</div>`;
+    }).join('');
+    tip.innerHTML = `<div style="color:var(--dim)">${new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</div>` + lines;
+    tip.style.display = 'block';
+    const left = e.offsetX > canvas.clientWidth / 2;
+    tip.style.left = left ? '' : (e.offsetX + 14) + 'px';
+    tip.style.right = left ? (canvas.clientWidth - e.offsetX + 14) + 'px' : '';
+  });
+  canvas.addEventListener('mouseleave', () => { tip.style.display = 'none'; flDrawChart(null); });
+}
+
+function flRenderTiles() {
+  const m = flMetric();
+  const now = Date.now();
+  const all = flSeries(m);
+  // Stoves heard from in the window get a tile, newest first; silent ones are listed in the note.
+  const heard = all.filter(s => s.last).sort((a, b) => b.last.t - a.last.t);
+  document.getElementById('fl-stoves').innerHTML = heard.map(s => {
+    const r = s.last;
+    const age = now - r.t;
+    const v = m.get(r);
+    const badNow = m === FL_METRIC.temp && typeof r.temp === 'number' && !plausibleValue('stove_temp', r.temp);
+    const val = badNow ? '<span style="color:var(--red)">bad reading</span>'
+      : v !== null ? Math.round(v) + m.unit : '—';
+    const seen = age < FL_ONLINE_MS
+      ? `<span class="ok">● live</span> · ${flAgo(age)} ago`
+      : `<span class="warn">● quiet</span> for ${flAgo(age)}`;
+    const mode = r.state ? (OV_MODE[r.state] || escapeHtml(String(r.state))) : '';
+    const dg = DIAG[r.diag];
+    const diag = dg && (dg.sev === 'warn' || dg.sev === 'crit')
+      ? `<br><span class="${dg.sev === 'crit' ? 'bad' : 'warn'}">${escapeHtml(dg.text)}</span>` : '';
+    const bad = s.bad ? `<br><span class="bad">${s.bad} impossible fire reading${s.bad === 1 ? '' : 's'} in 2 h — check the probe</span>` : '';
+    return `<div class="fl-stove${flHidden.has(s.serial) ? ' hidden' : ''}" onclick="flToggle('${escapeHtml(s.serial)}')" title="Click to show or hide on the chart">`
+      + `<div class="top"><span class="sw" style="background:${s.color}"></span><span class="ser">${escapeHtml(s.serial)}</span><span class="val">${val}</span></div>`
+      + `<div class="meta">${seen}${mode ? ' · ' + mode : ''}${diag}${bad}`
+      + `<button class="open" onclick="event.stopPropagation(); flOpenLive('${escapeHtml(s.serial)}')">Open live ›</button></div></div>`;
+  }).join('');
+}
+
+function flRenderNote() {
+  const all = flSeries(flMetric());
+  const silent = all.filter(s => s.loaded && !s.last && !s.err).map(s => s.serial);
+  const errs = all.filter(s => s.err).map(s => `${s.serial} (${s.err})`);
+  const parts = [];
+  if (flMsg) parts.push(escapeHtml(flMsg));
+  if (silent.length) parts.push(`No data in the last 2 h: ${silent.map(escapeHtml).join(', ')}.`);
+  if (errs.length) parts.push(`<span style="color:var(--red)">Could not load ${errs.map(escapeHtml).join(', ')}.</span>`);
+  if (flUpdatedAt) parts.push(`Updated ${new Date(flUpdatedAt).toLocaleTimeString()} · refreshes every 30 s while this tab is open. Click a stove to hide or show its line.`);
+  document.getElementById('fl-note').innerHTML = parts.join(' ');
 }
 
 // ============================================================
@@ -1740,6 +2181,7 @@ function fillForm() {
   document.getElementById('cfg-user').value   = cfg.user   || '';
   document.getElementById('cfg-pass').value   = cfg.pass   || '';
   document.getElementById('cfg-serial').value = cfg.serial || '';
+  fillSerialSelect();
 }
 
 // ============================================================
@@ -1781,6 +2223,7 @@ function loadConfigString() {
     document.getElementById('cfg-user').value   = c.user   || '';
     document.getElementById('cfg-pass').value   = c.pass   || '';
     document.getElementById('cfg-serial').value = c.serial || '';
+    if (client) disconnect();   // the string may name another stove
     saveAndConnect();
   } catch (e) {
     alert("That doesn't look like a valid config string.");
@@ -1796,9 +2239,12 @@ function saveAndConnect() {
   cfg.port   = parseInt(document.getElementById('cfg-port').value.trim()) || 8084;
   cfg.user   = document.getElementById('cfg-user').value.trim();
   cfg.pass   = document.getElementById('cfg-pass').value.trim();
-  cfg.serial = document.getElementById('cfg-serial').value.trim();
-  if (!cfg.broker || !cfg.user || !cfg.serial) { alert('Fill in broker, username and device serial'); return; }
+  cfg.serial = document.getElementById('cfg-serial').value.trim().toUpperCase();
+  if (!cfg.broker || !cfg.user || !cfg.serial) { alert('Fill in broker, username and pick a stove'); return; }
   localStorage.setItem(LS, JSON.stringify(cfg));
+  rememberSerial(cfg.serial);
+  serialOtherOpen = false;
+  fillSerialSelect();
   fillSupabaseForm();
   connect();
 }
