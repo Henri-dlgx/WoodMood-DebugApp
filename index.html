@@ -118,9 +118,17 @@
   table.fleet .warn{color:var(--amber)}
 
   /* stove picker on the Live tab: dropdown, with a free-text box for "Other…" */
-  .serial-pick{display:flex;gap:6px;min-width:0}
-  .serial-pick select{flex:1;min-width:0}
-  .serial-pick input{flex:1;min-width:0}
+  .serial-pick{position:relative;display:flex;min-width:0}
+  .serial-pick input{flex:1;min-width:0;border-top-right-radius:0;border-bottom-right-radius:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .serial-pick-btn{background:#0d0f14;border:1px solid var(--border);border-left:none;color:var(--dim);border-radius:0 6px 6px 0;padding:0 10px;font-size:12px}
+  .serial-pick-btn:hover{color:var(--text)}
+  .serial-menu{display:none;position:absolute;top:calc(100% + 4px);right:0;min-width:100%;width:240px;z-index:20;background:#0d0f14;border:1px solid var(--border);border-radius:6px;max-height:260px;overflow-y:auto;box-shadow:0 6px 18px rgba(0,0,0,.45)}
+  .serial-opt{padding:7px 10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;cursor:pointer}
+  .serial-opt:hover,.serial-opt.active{background:var(--blue);color:#fff}
+  .serial-opt.current::after{content:'  · current';color:var(--dim);font-family:sans-serif;font-size:11px}
+  .serial-opt.current:hover::after,.serial-opt.current.active::after{color:#e8eaf0}
+  .serial-hint{padding:7px 10px;font-size:11px;color:var(--dim);border-top:1px solid var(--border)}
+  .serial-hint:first-child{border-top:none}
 
   /* fleet live chart — every stove, last 2 h */
   .fl-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
@@ -306,8 +314,9 @@
       <input id="cfg-user"   placeholder="Username"/>
       <input id="cfg-pass"   placeholder="Password" type="password"/>
       <div class="serial-pick">
-        <select id="cfg-serial-sel" onchange="onSerialPick()" title="Stove to watch"></select>
-        <input id="cfg-serial" placeholder="Serial  e.g. ABC123" style="display:none"/>
+        <input id="cfg-serial" placeholder="Stove serial — type or pick" autocomplete="off" spellcheck="false"/>
+        <button type="button" class="serial-pick-btn" onmousedown="event.preventDefault()" onclick="serialMenuToggle()" title="Show the stove list" aria-label="Show the stove list">▾</button>
+        <div class="serial-menu" id="serial-menu"></div>
       </div>
       <button class="btn-connect" id="conn-btn" onclick="toggleConnect()">Connect</button>
     </div>
@@ -1623,16 +1632,18 @@ function renderFleet() {
 }
 
 // ============================================================
-// STOVE PICKER (Live tab) — a dropdown instead of a typed serial.
+// STOVE PICKER (Live tab) — a box you can type any serial into, with the
+// known stoves dropping down under it (the ▾ button, or as you type).
 // Serials are NOT written in this public page: the list is the encrypted fleet
-// block's historySerials (once the Fleet tab is unlocked) plus the stoves picked
-// on this device. "Other…" opens a box for a stove that is in neither.
-// The hidden #cfg-serial input stays the one source the rest of the page reads.
+// block's historySerials (once the Fleet tab is unlocked) plus the stoves used
+// on this device that answered. Enter, the Connect button, or clicking a stove connects.
+// #cfg-serial stays the one source the rest of the page reads.
 // ============================================================
 const RECENT_SERIALS_LS = 'woodmood_debug_recent_serials';
-const SERIAL_OTHER = '__other__';
 const SERIAL_RE = /^[A-Z0-9]{3,12}$/;
-let serialOtherOpen = false;
+let serialMenuOpen = false;
+let serialMenuFiltered = false;   // true once the user typed since the menu opened
+let serialMenuActive = -1;        // keyboard-highlighted row
 
 function recentSerials() {
   try {
@@ -1655,35 +1666,60 @@ function pickerSerials() {
   return out;
 }
 
-function fillSerialSelect() {
-  const sel = document.getElementById('cfg-serial-sel');
-  const input = document.getElementById('cfg-serial');
-  if (!sel) return;
-  const cur = input.value.trim().toUpperCase();
-  const list = pickerSerials();
-  if (!serialOtherOpen && cur && !list.includes(cur)) list.unshift(cur);
-  sel.innerHTML = (cur && !serialOtherOpen ? '' : '<option value="">— pick a stove —</option>')
-    + list.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')
-    + (fleetData ? '' : '<option value="" disabled>Unlock the Fleet tab to list every stove</option>')
-    + `<option value="${SERIAL_OTHER}">Other…</option>`;
-  sel.value = serialOtherOpen ? SERIAL_OTHER : (cur || '');
-  input.style.display = serialOtherOpen ? '' : 'none';
+function serialMenuList() {
+  const typed = document.getElementById('cfg-serial').value.trim().toUpperCase();
+  const all = pickerSerials();
+  return serialMenuFiltered && typed ? all.filter(s => s.includes(typed)) : all;
 }
 
-function onSerialPick() {
-  const sel = document.getElementById('cfg-serial-sel');
-  const input = document.getElementById('cfg-serial');
-  if (sel.value === SERIAL_OTHER) {
-    serialOtherOpen = true;
-    input.value = '';
-    input.style.display = '';
-    input.focus();
-    return;
+// Kept under its old name: fleet unlock/lock and connect call it to refresh the list.
+function fillSerialSelect() {
+  const menu = document.getElementById('serial-menu');
+  if (!menu) return;
+  if (!serialMenuOpen) { menu.style.display = 'none'; return; }
+  const typed = document.getElementById('cfg-serial').value.trim().toUpperCase();
+  const list = serialMenuList();
+  if (serialMenuActive >= list.length) serialMenuActive = list.length - 1;
+  let html = list.map((s, i) =>
+    `<div class="serial-opt${i === serialMenuActive ? ' active' : ''}${s === (cfg.serial || '').toUpperCase() ? ' current' : ''}"` +
+    ` onmousedown="event.preventDefault(); serialPick('${escapeHtml(s)}')">${escapeHtml(s)}</div>`).join('');
+  if (!list.length) {
+    html += typed
+      ? `<div class="serial-hint">Not in the list — press Enter to connect to <b>${escapeHtml(typed)}</b></div>`
+      : '<div class="serial-hint">No stoves yet — type a serial and press Enter</div>';
   }
-  serialOtherOpen = false;
-  input.style.display = 'none';
-  input.value = sel.value;
-  if (!sel.value) return;
+  if (!fleetData) html += '<div class="serial-hint">Unlock the Fleet tab to list every stove</div>';
+  menu.innerHTML = html;
+  menu.style.display = 'block';
+}
+
+function serialMenuShow(filtered) {
+  serialMenuOpen = true;
+  serialMenuFiltered = filtered;
+  serialMenuActive = -1;
+  fillSerialSelect();
+}
+
+function serialMenuHide() {
+  serialMenuOpen = false;
+  fillSerialSelect();
+}
+
+function serialMenuToggle() {
+  if (serialMenuOpen) serialMenuHide();
+  else { serialMenuShow(false); document.getElementById('cfg-serial').focus(); }
+}
+
+function serialConnectTyped() {
+  serialMenuHide();
+  if (!document.getElementById('cfg-serial').value.trim()) return;
+  if (client) disconnect();
+  saveAndConnect();
+}
+
+function serialPick(s) {
+  document.getElementById('cfg-serial').value = s;
+  serialMenuHide();
   // Picking a stove switches to it straight away (when the login is filled in).
   const ready = ['cfg-broker', 'cfg-user'].every(id => document.getElementById(id).value.trim());
   if (client) disconnect();
@@ -1691,12 +1727,37 @@ function onSerialPick() {
 }
 
 function serialPickWire() {
-  document.getElementById('cfg-serial').addEventListener('keydown', e => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    if (client) disconnect();
-    saveAndConnect();
+  const input = document.getElementById('cfg-serial');
+  input.addEventListener('input', () => {
+    const pos = input.selectionStart;
+    input.value = input.value.toUpperCase();
+    try { input.setSelectionRange(pos, pos); } catch (e) {}
+    serialMenuShow(true);
   });
+  input.addEventListener('keydown', e => {
+    const list = serialMenuOpen ? serialMenuList() : [];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!serialMenuOpen) { serialMenuShow(false); return; }
+      if (!list.length) return;
+      serialMenuActive = e.key === 'ArrowDown'
+        ? Math.min(list.length - 1, serialMenuActive + 1)
+        : Math.max(0, serialMenuActive - 1);
+      fillSerialSelect();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (serialMenuOpen && serialMenuActive >= 0 && list[serialMenuActive]) serialPick(list[serialMenuActive]);
+      else serialConnectTyped();
+    } else if (e.key === 'Escape') {
+      serialMenuHide();
+    }
+  });
+  input.addEventListener('blur', () => serialMenuHide());
+  // Clicking into the box selects the serial in it, so typing replaces it.
+  // (The mouseup that follows the focusing click would clear the selection.)
+  let justFocused = false;
+  input.addEventListener('focus', () => { input.select(); justFocused = true; });
+  input.addEventListener('mouseup', e => { if (justFocused) { e.preventDefault(); justFocused = false; } });
 }
 
 // ============================================================
@@ -1805,7 +1866,6 @@ function flToggle(serial) {
 }
 
 function flOpenLive(serial) {
-  serialOtherOpen = false;
   document.getElementById('cfg-serial').value = serial;
   switchTab('live');
   fillSerialSelect();
@@ -2240,10 +2300,9 @@ function saveAndConnect() {
   cfg.user   = document.getElementById('cfg-user').value.trim();
   cfg.pass   = document.getElementById('cfg-pass').value.trim();
   cfg.serial = document.getElementById('cfg-serial').value.trim().toUpperCase();
-  if (!cfg.broker || !cfg.user || !cfg.serial) { alert('Fill in broker, username and pick a stove'); return; }
+  if (!cfg.broker || !cfg.user || !cfg.serial) { alert('Fill in broker, username and a stove serial'); return; }
   localStorage.setItem(LS, JSON.stringify(cfg));
-  rememberSerial(cfg.serial);
-  serialOtherOpen = false;
+  document.getElementById('cfg-serial').value = cfg.serial;
   fillSerialSelect();
   fillSupabaseForm();
   connect();
@@ -2340,6 +2399,7 @@ function onMessage(topic, payloadBuf, packet) {
   logRow(sub, payload);
 
   if (sub === 'status/full') {
+    rememberSerial(cfg.serial);   // only stoves that answered go in the list, not typos
     try {
       full = JSON.parse(payload); lastFullAt = Date.now(); renderAll(); recordHistory();
       if (typeof full.uptime === 'number') {
