@@ -2691,8 +2691,33 @@ async function loadHistUnit(stove, topic, latest, headers) {
 // FIELD DISCOVERY & SUMMARY STATS (drives the field picker,
 // the summary table, and what the chart is allowed to plot)
 // ============================================================
+
+// Readings no working sensor can give. A failing thermocouple (87FQ8F, Dec 17 2026)
+// logged stove_temp = 2147483647 — (int)NaN — and every chart scales a line to its
+// own min/max, so a single such row flattened every real reading into a line along
+// the bottom. They are left out of the charts and the summary stats (and counted, so
+// the fault stays visible); the raw rows and the CSV export still carry them.
+const PLAUSIBLE_RANGE = {
+  stove_temp: [-50, 1100],   // the MAX6675 tops out at 1023.75 °C
+  setpoint:   [-50, 1100],
+  chip_temp:  [-50, 150],
+  room_temp:  [-60, 90],     // also drops -999 = BLE room sensor unavailable
+};
+function plausibleValue(field, v) {
+  if (typeof v !== 'number' || !isFinite(v)) return false;
+  const r = PLAUSIBLE_RANGE[field];
+  return !r || (v >= r[0] && v <= r[1]);
+}
+let fieldDropped = new Map();   // field -> how many impossible readings were left out
+
+function droppedNote(field) {
+  const n = fieldDropped.get(field) || 0;
+  return n ? ` <span style="color:var(--amber)" title="Values no working sensor can give (e.g. 2147483647 from a failed probe read) — left out so they do not squash the chart. They are still in the raw rows and the CSV.">· ${n} impossible reading${n === 1 ? '' : 's'} left out</span>` : '';
+}
+
 function analyzeHistory() {
   const stats = new Map();
+  const dropped = new Map();
   histRows.forEach(r => {
     const p = r.payload;
     if (!p || typeof p !== 'object') return;
@@ -2700,6 +2725,7 @@ function analyzeHistory() {
       const v = p[k];
       const isBool = typeof v === 'boolean';
       if (typeof v !== 'number' && !isBool) return;
+      if (!isBool && !plausibleValue(k, v)) { dropped.set(k, (dropped.get(k) || 0) + 1); return; }
       const num = isBool ? (v ? 1 : 0) : v;
       let s = stats.get(k);
       if (!s) { s = { count: 0, min: Infinity, max: -Infinity, sum: 0, last: num, isBoolean: isBool, trueCount: 0 }; stats.set(k, s); }
@@ -2712,6 +2738,7 @@ function analyzeHistory() {
     });
   });
   fieldStats = stats;
+  fieldDropped = dropped;
   discoveredFields = Array.from(stats.keys()).sort();
   renderFieldCheckboxes();
   renderFieldStatsTable();
@@ -2763,7 +2790,7 @@ function renderFieldStatsTable() {
     const s = fieldStats.get(f);
     const summary = s.isBoolean
       ? `true ${(100 * s.trueCount / s.count).toFixed(0)}% of ${s.count} samples`
-      : `min ${fmtNum(s.min)} · max ${fmtNum(s.max)} · avg ${fmtNum(s.sum / s.count)} · last ${fmtNum(s.last)} (${s.count} samples)`;
+      : `min ${fmtNum(s.min)} · max ${fmtNum(s.max)} · avg ${fmtNum(s.sum / s.count)} · last ${fmtNum(s.last)} (${s.count} samples)` + droppedNote(f);
     return `<div class="log-row"><span class="log-topic" style="flex:0 0 160px" title="${f}">${f}</span><span class="log-payload">${summary}</span></div>`;
   }).join('');
 }
@@ -2806,7 +2833,7 @@ function fieldSeries(field) {
     const p = r.payload;
     if (!p || typeof p !== 'object') return;
     const v = p[field];
-    if (typeof v === 'number') pts.push({ t: new Date(r.received_at).getTime(), v });
+    if (typeof v === 'number') { if (plausibleValue(field, v)) pts.push({ t: new Date(r.received_at).getTime(), v }); }
     else if (typeof v === 'boolean') pts.push({ t: new Date(r.received_at).getTime(), v: v ? 1 : 0 });
   });
   return pts;
@@ -2934,7 +2961,7 @@ function renderHistoryChart() {
     const vs = s.pts.map(p => p.v);
     const vMin = Math.min(...vs), vMax = Math.max(...vs), vLast = vs[vs.length - 1];
     return `<div class="kv"><div class="k"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${s.color};margin-right:5px"></span>${s.field}</div>`
-      + `<div class="v">min ${fmtNum(vMin)} · max ${fmtNum(vMax)} · last ${fmtNum(vLast)}</div></div>`;
+      + `<div class="v">min ${fmtNum(vMin)} · max ${fmtNum(vMax)} · last ${fmtNum(vLast)}${droppedNote(s.field)}</div></div>`;
   }).join('');
 }
 
@@ -3147,8 +3174,7 @@ function tlBuild() {
     const raw = []; let mn = Infinity, mx = -Infinity;
     fullRows.forEach(fr => {
       const v = fr.p[s.key];
-      if (typeof v !== 'number') return;
-      if (s.key === 'room_temp' && v <= -100) return; // -999 = BLE room sensor unavailable
+      if (!plausibleValue(s.key, v)) return;   // failed-probe sentinels, -999 room sensor, NaN
       raw.push({ t: fr.t, v });
       if (v < mn) mn = v; if (v > mx) mx = v;
     });
@@ -3391,7 +3417,7 @@ function tlRenderChips() {
   const el = document.getElementById('tl-chips');
   let h = TL_SERIES.map(s => {
     const on = tlEnabled[s.key];
-    return `<button data-k="${s.key}" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:16px;font-size:12px;font-weight:600;cursor:pointer;background:${on ? '#0d0f14' : 'transparent'};border:1px solid ${on ? s.color : 'var(--border)'};color:${on ? 'var(--text)' : 'var(--dim)'}"><span style="width:9px;height:9px;border-radius:2px;background:${on ? s.color : '#3a3f4b'}"></span>${s.label}</button>`;
+    return `<button data-k="${s.key}" style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:16px;font-size:12px;font-weight:600;cursor:pointer;background:${on ? '#0d0f14' : 'transparent'};border:1px solid ${on ? s.color : 'var(--border)'};color:${on ? 'var(--text)' : 'var(--dim)'}"><span style="width:9px;height:9px;border-radius:2px;background:${on ? s.color : '#3a3f4b'}"></span>${s.label}${(fieldDropped.get(s.key) || 0) ? `<span style="color:var(--amber);font-weight:400" title="${fieldDropped.get(s.key)} impossible reading(s) left out of this line — see the summary below">⚠ ${fieldDropped.get(s.key)}</span>` : ''}</button>`;
   }).join('');
   h += `<button id="tl-normb" style="margin-left:auto;padding:5px 10px;border-radius:16px;font-size:12px;font-weight:600;cursor:pointer;background:${tlNorm ? 'rgba(74,158,255,.15)' : 'transparent'};border:1px solid ${tlNorm ? 'var(--blue)' : 'var(--border)'};color:${tlNorm ? 'var(--blue)' : 'var(--dim)'}">scale each to its own range</button>`;
   el.innerHTML = h;
